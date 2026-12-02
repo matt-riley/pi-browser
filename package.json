@@ -33,5 +33,8 @@
   "devDependencies": {
     "playwright": "^1.63.0",
     "typebox": "^1.3.34"
+  },
+  "overrides": {
+    "minimatch": "11.0.8"
   }
 }
