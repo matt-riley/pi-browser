@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@typesafe-ai/sdk": "^0.7.0",
-    "ws": "^8.22.0"
+    "ws": "^8.23.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -35,6 +35,7 @@
     "typebox": "^1.3.34"
   },
   "overrides": {
-    "minimatch": "11.0.8"
+    "minimatch": "11.0.8",
+    "cross-spawn": "7.1.2"
   }
 }
