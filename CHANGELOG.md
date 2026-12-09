@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.1.0](https://github.com/matt-riley/pi-browser/compare/pi-browser-v1.0.0...pi-browser-v1.1.0) (2026-12-09)
+
+
+### Features
+
+* report honest follow_link effects ([#17](https://github.com/matt-riley/pi-browser/issues/17)) ([a7a7617](https://github.com/matt-riley/pi-browser/commit/a7a7617b0bed8bb28dec5e9abd01a058716c2f9d))
+
+
+### Bug Fixes
+
+* **deps:** bump minimatch to 11.0.8 (CVE-2026-140008, CVE-2026-140007) ([#19](https://github.com/matt-riley/pi-browser/issues/19)) ([e6b116f](https://github.com/matt-riley/pi-browser/commit/e6b116fbc593ee2f43b64644673c905267b3e601))
+* **deps:** bump ws to 8.23.1 and override cross-spawn to 7.1.2 ([#20](https://github.com/matt-riley/pi-browser/issues/20)) ([308daf7](https://github.com/matt-riley/pi-browser/commit/308daf74b1e407a20a376a308a3f1a0512fc918f))
+
 ## [1.0.0](https://github.com/matt-riley/pi-browser/compare/pi-browser-v0.1.0...pi-browser-v1.0.0) (2026-11-19)
 
 
