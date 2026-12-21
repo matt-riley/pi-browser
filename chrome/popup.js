@@ -1,5 +1,3 @@
-import { openURL, sitePermission } from './open-sites.js';
-
 const $ = (id) => document.getElementById(id);
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 $('tab').textContent = tab?.title || 'No active tab';
@@ -16,10 +14,6 @@ function render(state) {
   const sessions = Array.isArray(state?.sessions) ? state.sessions : [];
   const sharing = shares.includes(tab?.id);
   const opened = state?.openedTabs?.includes(tab?.id);
-  const sites = state?.openSites ?? [];
-  $('approved-sites').textContent = sites.join(', ');
-  $('allow-open').disabled = !state?.connected;
-  $('clear-open').disabled = !sites.length;
   $('status').textContent = state?.connected
     ? `Paired with Pi · ${sessions.length || 1} session(s) · ${shares.length} shared tab(s)` +
       (opened ? ' · this tab belongs to one Pi session' : sharing ? ' · this tab is shared with every Pi session' : '')
@@ -47,19 +41,9 @@ $('pairing').addEventListener('submit', async (event) => {
 });
 $('share').addEventListener('click', () => action({ type: 'share', tabId: tab.id }));
 $('revoke').addEventListener('click', () => action({ type: 'revoke', tabId: tab.id }));
-$('open-sites').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  $('open-error').textContent = '';
-  try {
-    const url = openURL($('open-url').value.trim());
-    if (!(await chrome.permissions.request(sitePermission(url)))) throw new Error('Chrome site access was not approved.');
-    await action({ type: 'allow_open_site', origin: url.origin });
-    $('open-url').value = '';
-  } catch (error) {
-    $('open-error').textContent = error.message;
-  }
+$('manage-sites').addEventListener('click', () => {
+  void chrome.tabs.create({ url: chrome.runtime.getURL('sites.html') }).catch((error) => { $('status').textContent = error.message; });
 });
-$('clear-open').addEventListener('click', () => action({ type: 'clear_open_sites' }).catch(() => {}));
 $('stop').addEventListener('click', () => action({ type: 'stop' }));
 await action({ type: 'status' }).catch(() => {});
 // The popup is not the reconnect engine; just reflect background connection changes.

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sites Pi can open</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="settings">
+  <h1>Sites Pi can open</h1>
+  <p>Approve a site once to let Pi open its own tabs there. Existing tabs stay private unless you share them.</p>
+  <form id="open-sites">
+    <label for="open-url">Full site URL</label>
+    <input id="open-url" type="url" required maxlength="2048" placeholder="https://example.com" autocomplete="off" spellcheck="false">
+    <button id="allow-open" type="submit" disabled>Approve site</button>
+  </form>
+  <p id="approved-sites" role="status" aria-live="polite"></p>
+  <p id="open-error" role="alert"></p>
+  <button id="clear-open" type="button" disabled>Clear site approvals</button>
+  <script type="module" src="sites.js"></script>
+</body>
+</html>

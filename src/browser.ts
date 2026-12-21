@@ -67,6 +67,18 @@ export class Browser {
     }
   }
 
+  async open(url, signal) {
+    const opened = await this.bridge.request('open', { url }, { signal });
+    if (opened?.status === 'opened' && Number.isSafeInteger(opened.tabId) && opened.tabId >= 0 &&
+        typeof opened.title === 'string' && typeof opened.url === 'string') {
+      return { status: opened.status, tabId: opened.tabId, title: opened.title, url: opened.url };
+    }
+    if (opened?.status === 'opened_not_shared' && typeof opened.reason === 'string') {
+      return { status: opened.status, reason: opened.reason };
+    }
+    throw new Error('Invalid browser open response; do not retry automatically');
+  }
+
   async tabs(signal) {
     const tabs = await this.bridge.request('tabs', {}, { signal });
     if (!Array.isArray(tabs) || tabs.length > 254 || tabs.some((t) =>

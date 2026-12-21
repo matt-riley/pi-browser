@@ -11,6 +11,11 @@ const openSites = new Set();
 const shared = new Map();
 // Pi sessions connected through the bridge, as announced by the port owner. Shown in the popup.
 let sessions = [];
+let opening = 0;
+const TAB_LIMIT = 254;
+const REJOIN_GRACE_MS = 5000;
+const awaitingRejoin = new Set();
+let rejoinTimer;
 const queues = new Map();
 const requests = new Map();
 let controls = Promise.resolve();
@@ -37,10 +42,28 @@ const validSessions = (list) => (Array.isArray(list) ? list.slice(0, 32) : [])
   .filter((item) => SESSION.test(item?.id ?? '') && typeof item.label === 'string')
   .map(({ id, label }) => ({ id, label: label.slice(0, 100) }));
 
-function setSessions(next) {
+function pruneAbsentOwners() {
+  const owners = new Set(sessions.map(({ id }) => id));
+  for (const [tabId, grant] of shared) {
+    if (grant.owner && !owners.has(grant.owner) && !awaitingRejoin.has(grant.owner)) dropTab(tabId);
+  }
+}
+function setSessions(next, { reconnect = false } = {}) {
   sessions = validSessions(next);
   const owners = new Set(sessions.map(({ id }) => id));
-  for (const [tabId, grant] of shared) if (grant.owner && !owners.has(grant.owner)) dropTab(tabId);
+  if (reconnect) {
+    clearTimeout(rejoinTimer);
+    awaitingRejoin.clear();
+    // The new hub can pair before surviving clients rejoin. These grants stay
+    // owner-only; a session that reappears then leaves loses access immediately.
+    for (const { owner } of shared.values()) if (owner && !owners.has(owner)) awaitingRejoin.add(owner);
+    if (awaitingRejoin.size) rejoinTimer = setTimeout(() => {
+      awaitingRejoin.clear();
+      if (connected) pruneAbsentOwners();
+    }, REJOIN_GRACE_MS);
+  }
+  for (const id of owners) awaitingRejoin.delete(id);
+  pruneAbsentOwners();
 }
 const badge = (tabId, text) => chrome.action.setBadgeText({ tabId, text }).catch(() => {});
 const persist = () => chrome.storage.session.set({ shares: [...shared.keys()] });
@@ -65,7 +88,11 @@ function disconnect({ reconnect = false, keepShares = false } = {}) {
   const old = socket;
   socket = null;
   sessions = [];
-  if (!keepShares) for (const id of [...shared.keys()]) dropTab(id);
+  if (!keepShares) {
+    clearTimeout(rejoinTimer);
+    awaitingRejoin.clear();
+    for (const id of [...shared.keys()]) dropTab(id);
+  }
   cancelRequests();
   old?.close();
   if (reconnect) scheduleReconnect();
@@ -114,7 +141,7 @@ async function pair(port, token, { automatic = false } = {}) {
         connected = true;
         reconnectDelay = 1000;
         pairingProfile = { port, token };
-        setSessions(message.sessions);
+        setSessions(message.sessions, { reconnect: automatic });
         clearTimeout(timer);
         heartbeat = setInterval(() => {
           if (Date.now() - lastPong > 45_000) { disconnect({ reconnect: true, keepShares: true }); return; }
@@ -170,7 +197,10 @@ async function approvedTab(tabId, grant, sessionId) {
     dropTab(tabId);
     throw new Error('Tab moved to another site, so it is no longer shared. Share it again from the Pi Browser popup.');
   }
-  if (current.owner && !(await canOpen(url))) throw new Error('Site approval was revoked.');
+  if (current.owner && !(await canOpen(url))) {
+    if (shared.get(tabId) === current) dropTab(tabId);
+    throw new Error('Site approval was revoked.');
+  }
   if (shared.get(tabId) !== current) throw new Error('Tab sharing revoked');
   return { tab, grant: current };
 }
@@ -188,14 +218,14 @@ async function dom(tabId, grant, type, args, request, ws) {
   return response.result;
 }
 async function waitForComplete(tabId, request, ws) {
-  const until = Math.min(Date.now() + 5000, request.expiresAt);
+  const until = Math.min(Date.now() + 12_000, request.expiresAt - 250);
   while (Date.now() < until) {
     const tab = await chrome.tabs.get(tabId);
     check(request, ws);
     if (tab.status === 'complete') return tab;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error('Page still loading; read it again later');
+  throw new Error('Page did not finish loading before the open deadline. The tab remains in Chrome; do not retry automatically.');
 }
 async function observeAfterClick(tabId, grant, request, ws) {
   // Bounded wait, no action retries. This is an observation, not proof of goal completion.
@@ -218,14 +248,16 @@ function checkOwner(request) {
 async function openTab(value, request, ws) {
   const url = openURL(value);
   checkOwner(request);
-  if (!(await canOpen(url))) throw new Error(`Approve ${url.origin} under “Sites Pi can open” in the Pi Browser popup first.`);
+  if (!(await canOpen(url))) throw new Error(`Approve ${url.origin} under “Sites Pi can open” in Pi Browser settings first.`);
   check(request, ws);
   checkOwner(request);
-  if (shared.size >= 254) throw new Error('At most 254 tabs can be in use');
-  const created = await chrome.tabs.create({ url: url.href, active: false });
-  if (!Number.isSafeInteger(created.id)) throw new Error('Chrome did not return a tab ID');
-  const tabId = created.id;
+  checkTabCapacity();
+  opening++;
+  let tabId;
   try {
+    const created = await chrome.tabs.create({ url: url.href, active: false });
+    if (!Number.isSafeInteger(created.id)) throw new Error('Chrome did not return a tab ID');
+    tabId = created.id;
     check(request, ws);
     const tab = await waitForComplete(tabId, request, ws);
     if (tabOrigin(tab.url) !== url.origin) {
@@ -234,20 +266,23 @@ async function openTab(value, request, ws) {
     if (!(await canOpen(url))) throw new Error('Site approval was revoked.');
     check(request, ws);
     checkOwner(request);
-    if (shared.size >= 254) throw new Error('At most 254 tabs can be in use');
     if (shared.has(tabId)) throw new Error('Tab sharing changed while opening; check browser_tabs.');
     shared.set(tabId, { origin: url.origin, id: crypto.randomUUID(), owner: request.sessionId });
     void badge(tabId, 'PI');
     void persist();
     return { status: 'opened', ...tabEntry(tab) };
   } catch (error) {
+    if (tabId === undefined) throw error;
     // Don't retry a side effect. A slow page can stay open, but never gets a grant.
     if (!connected || socket !== ws || request.cancelled || !sessions.some(({ id }) => id === request.sessionId)) {
       // Only remove the tab we created, unless the user has since explicitly shared it.
       if (!shared.has(tabId)) await chrome.tabs.remove(tabId).catch(() => {});
     }
     throw new Error(`Tab was opened but not shared: ${error.message}`);
-  }
+  } finally { opening--; }
+}
+function checkTabCapacity() {
+  if (shared.size + opening >= TAB_LIMIT) throw new Error(`At most ${TAB_LIMIT} tabs can be in use`);
 }
 function tabOrigin(value) {
   try {
@@ -308,7 +343,7 @@ async function execute(message, ws) {
       !Number.isFinite(message.expiresAt) || message.expiresAt > Date.now() + 30_000) return;
   const request = { expiresAt: message.expiresAt, cancelled: false, sessionId: message.sessionId };
   requests.set(message.id, request);
-  const key = message.args?.tabId ?? 'tabs';
+  const key = message.op === 'open' ? Symbol() : message.args?.tabId ?? 'tabs';
   const work = (queues.get(key) ?? Promise.resolve()).catch(() => {}).then(() => run(message, request, ws));
   queues.set(key, work);
   try {
@@ -349,6 +384,9 @@ const ready = (async () => {
       }
     } catch { /* Invalid persisted approvals are ignored. */ }
   }
+  if (stored.openSites !== undefined && (!Array.isArray(stored.openSites) || openSites.size !== stored.openSites.length)) {
+    await chrome.storage.local.set({ openSites: [...openSites] });
+  }
   const stale = origins.filter((pattern) => !retained.has(pattern));
   if (stale.length) await chrome.permissions.remove({ origins: stale }).catch(() => {});
   await chrome.action.setBadgeBackgroundColor({ color: '#b42318' });
@@ -368,7 +406,12 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   // Only extension UI may pair/share/revoke. Content scripts cannot grant themselves access.
-  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return;
+  if (sender.id !== chrome.runtime.id) return;
+  const fromSites = sender.url === chrome.runtime.getURL('sites.html');
+  if (fromSites) {
+    if (!['status', 'allow_open_site', 'clear_open_sites'].includes(message?.type)) return;
+  } else if (sender.url !== chrome.runtime.getURL('popup.html') ||
+      ['allow_open_site', 'clear_open_sites'].includes(message?.type)) return;
   // STOP bypasses pending controls so a stalled pair/share cannot delay revocation.
   if (message?.type === 'stop') {
     forgetPairing();
@@ -391,16 +434,19 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       openSites.clear();
       for (const [id, grant] of shared) if (grant.owner) dropTab(id);
       await chrome.storage.local.set({ openSites: [] });
-      const { origins } = await chrome.permissions.getAll();
-      if (origins?.length) await chrome.permissions.remove({ origins });
+      const { origins = [] } = await chrome.permissions.getAll();
+      const required = new Set(chrome.runtime.getManifest().host_permissions ?? []);
+      const optional = origins.filter((pattern) => !required.has(pattern));
+      if (optional.length) await chrome.permissions.remove({ origins: optional });
     } else if (message?.type === 'share') {
       if (!connected) throw new Error('Pair with Pi before sharing a tab');
       const tab = await chrome.tabs.get(message.tabId);
       const url = new URL(tab.url);
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Only ordinary HTTP(S) tabs can be shared');
-      if (shared.size >= 254 && !shared.has(tab.id)) throw new Error('At most 254 tabs can be shared');
+      if (!shared.has(tab.id)) checkTabCapacity();
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
       if (!connected || epoch !== controlEpoch) throw new Error('Disconnected while sharing');
+      if (!shared.has(tab.id)) checkTabCapacity();
       shared.set(tab.id, { origin: url.origin, id: crypto.randomUUID() });
       await badge(tab.id, 'ON');
       await persist();
@@ -414,11 +460,18 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 });
 chrome.permissions.onRemoved.addListener(({ origins }) => {
   const removed = new Set(origins ?? []);
-  const revoked = [...openSites].filter((origin) => removed.has(sitePermission(new URL(origin)).origins[0]));
-  if (!revoked.length) return;
-  for (const origin of revoked) openSites.delete(origin);
-  for (const [id, grant] of shared) if (grant.owner && !openSites.has(grant.origin)) dropTab(id);
-  void chrome.storage.local.set({ openSites: [...openSites] });
+  if (!removed.size) return;
+  // This event can be the reason the worker woke up. Wait for startup, then
+  // serialize with approval and clear operations so persisted state agrees.
+  controls = controls.catch(() => {}).then(async () => {
+    await ready;
+    const revoked = [...openSites].filter((origin) => removed.has(sitePermission(new URL(origin)).origins[0]));
+    if (!revoked.length) return;
+    for (const origin of revoked) openSites.delete(origin);
+    for (const [id, grant] of shared) if (grant.owner && !openSites.has(grant.origin)) dropTab(id);
+    await chrome.storage.local.set({ openSites: [...openSites] });
+  });
+  void controls.catch(() => {});
 });
 chrome.tabs.onRemoved.addListener((id) => dropTab(id));
 chrome.tabs.onUpdated.addListener((id, change) => {

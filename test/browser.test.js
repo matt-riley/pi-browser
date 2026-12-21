@@ -186,3 +186,18 @@ test('model-facing tab overview is bounded while Jev still sees every tab', asyn
   const selected = await browser.tabs(undefined);
   assert.equal(selected.length, 60, 'Jev selection must still consider every tab, not the bounded overview');
 });
+
+test('opening validates both result shapes without retrying a malformed result', async () => {
+  const calls = [];
+  let reply = { status: 'opened', tabId: 7, title: 'Example', url: 'https://example.com/' };
+  const url = 'https://example.com/';
+  const signal = new AbortController().signal;
+  const browser = new Browser({ request: async (...args) => { calls.push(args); return reply; } });
+  assert.deepEqual(await browser.open(url, signal), reply);
+  assert.deepEqual(calls, [['open', { url }, { signal }]]);
+  reply = { status: 'opened_not_shared', reason: 'Moved to another origin.' };
+  assert.deepEqual(await browser.open(url, signal), reply);
+  reply = { status: 'opened', tabId: '7' };
+  await assert.rejects(browser.open(url, signal), /Invalid browser open response/);
+  assert.equal(calls.length, 3);
+});
