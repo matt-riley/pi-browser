@@ -422,12 +422,12 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   const work = controls.catch(() => {}).then(async () => {
     await ready;
     if (message?.type === 'status') { scheduleReconnect(0); return status(); }
-    if (epoch !== controlEpoch) throw new Error('Popup request cancelled by disconnect; try again');
+    // Site settings are local; a failed Pi reconnect must not cancel them.
+    if (!fromSites && epoch !== controlEpoch) throw new Error('Popup request cancelled by disconnect; try again');
     if (message?.type === 'pair') await pair(message.port, message.token);
     else if (message?.type === 'allow_open_site') {
       const url = openURL(message.origin);
       if (!(await chrome.permissions.contains(sitePermission(url)))) throw new Error('Chrome did not grant site access.');
-      if (epoch !== controlEpoch) throw new Error('Site approval interrupted by disconnect; try again.');
       openSites.add(url.origin);
       await chrome.storage.local.set({ openSites: [...openSites] });
     } else if (message?.type === 'clear_open_sites') {

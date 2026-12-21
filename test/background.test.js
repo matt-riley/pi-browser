@@ -3,11 +3,16 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // Load the extension worker against a minimal fake of the Chrome APIs it touches at startup.
-async function startWorker({ stored, origins, exercise, onWake }) {
+async function startWorker({ stored, origins, exercise, onWake, contains = async () => false, connect }) {
   const calls = [];
   const event = { addListener() {} };
   let onMessage;
   let onRemoved;
+  const nativeSocket = globalThis.WebSocket;
+  if (connect) globalThis.WebSocket = class {
+    constructor() { connect(this); }
+    close() { this.onclose?.(); }
+  };
   globalThis.chrome = {
     storage: {
       session: { get: async () => ({}), set: async () => {}, clear: async () => {} },
@@ -16,6 +21,7 @@ async function startWorker({ stored, origins, exercise, onWake }) {
     },
     permissions: {
       onRemoved: { addListener: (handler) => { onRemoved = handler; } },
+      contains,
       getAll: async () => ({ origins: [...origins], permissions: ['activeTab', 'alarms', 'scripting', 'storage', 'tabs'] }),
       remove: async (request) => { calls.push(['permissions.remove', request]); return true; },
     },
@@ -26,14 +32,19 @@ async function startWorker({ stored, origins, exercise, onWake }) {
     tabs: { onRemoved: event, onUpdated: event },
   };
   await import(`../chrome/background.js?worker=${Math.random()}`);
-  const popup = (message) => new Promise((resolve) => onMessage(message, { id: 'fixture', url: 'sites.html' }, resolve));
+  const send = (message, page = 'sites.html') =>
+    new Promise((resolve) => onMessage(message, { id: 'fixture', url: page }, resolve));
   const revoke = (patterns) => onRemoved({ origins: patterns });
   try {
     onWake?.(revoke);
-    await popup({ type: 'status' });
-    if (exercise) await exercise(popup, calls, revoke);
+    await send({ type: 'status' });
+    if (exercise) await exercise(send, calls, revoke);
     await delay(20);
-  } finally { delete globalThis.chrome; }
+  } finally {
+    if (connect) await send({ type: 'stop' }, 'popup.html');
+    globalThis.WebSocket = nativeSocket;
+    delete globalThis.chrome;
+  }
   return calls;
 }
 
@@ -102,4 +113,38 @@ test('a permission removal waking the worker prunes saved approvals, including e
 test('startup persists the pruned list even if no removal event arrives', async () => {
   const calls = await startWorker({ stored: { openSites: ['https://example.com'] }, origins: [] });
   assert.deepEqual(calls, [['storage.remove', 'policies'], ['storage.set', { openSites: [] }]]);
+});
+
+test('a reconnect failure neither interrupts an in-flight site approval nor cancels a queued clear', { timeout: 3000 }, async () => {
+  const pattern = 'https://example.com/*';
+  const base = 'https://example.com';
+  const origin = base + ':8443';
+  const socket = Promise.withResolvers();
+  const checking = Promise.withResolvers();
+  const permission = Promise.withResolvers();
+  const calls = await startWorker({
+    stored: { pairing: { port: 43210, token: 'a'.repeat(64) }, openSites: [base] },
+    origins: [pattern],
+    connect: socket.resolve,
+    contains() { checking.resolve(); return permission.promise; },
+    exercise: async (settings) => {
+      const reconnect = await socket.promise;
+      const approve = settings({ type: 'allow_open_site', origin });
+      await checking.promise;
+      const clear = settings({ type: 'clear_open_sites' });
+      reconnect.close();
+      permission.resolve(true);
+      const approved = await approve;
+      const cleared = await clear;
+      assert.equal(approved.error, undefined);
+      assert.equal(cleared.error, undefined);
+      assert.deepEqual(approved.result.openSites, [base, origin]);
+      assert.deepEqual(cleared.result.openSites, []);
+    },
+  });
+  assert.deepEqual(calls.filter(([op]) => op === 'storage.set' || op === 'permissions.remove'), [
+    ['storage.set', { openSites: [base, origin] }],
+    ['storage.set', { openSites: [] }],
+    ['permissions.remove', { origins: [pattern] }],
+  ]);
 });
