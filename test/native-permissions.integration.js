@@ -40,6 +40,7 @@ for (const decision of ['deny', 'allow']) {
     const base = `chrome-extension://${new URL(worker.url()).hostname}`;
     const existing = await context.newPage();
     await existing.goto(origin + '/existing');
+    assert.equal(await existing.evaluate(() => isSecureContext), false);
     const popup = await context.newPage();
     await popup.goto(base + '/popup.html');
     await popup.locator('#port').fill(String(bridge.pairing.port));
@@ -71,6 +72,10 @@ for (const decision of ['deny', 'allow']) {
       assert.deepEqual(await other.request('tabs'), []);
       await assert.rejects(other.request('read', { tabId: tabs[0].tabId }), /not shared/);
       assert.match((await bridge.request('read', { tabId: tabs[0].tabId })).title, /Pi native smoke/);
+      await settings.getByRole('button', { name: 'Clear site approvals' }).click();
+      await settings.getByText('No approved sites.').waitFor();
+      assert.equal(await settings.evaluate(() => chrome.permissions.contains({ origins: ['http://pi-browser-native.test/*'] })), false);
+      assert.deepEqual(await bridge.request('tabs'), []);
     }
   });
 }
