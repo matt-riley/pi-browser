@@ -10,3 +10,4 @@ button:disabled { cursor: default; }
 #status, #tab, #approved-sites, #open-error { overflow-wrap: anywhere; }
 #approved-sites:empty, #open-error:empty { display: none; }
 [hidden] { display: none; }
+body.settings { width: auto; max-width: 32rem; margin: 24px auto; }

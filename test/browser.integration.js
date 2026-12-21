@@ -358,7 +358,9 @@ test('several Pi sessions share one Chrome pairing but Pi-opened tabs stay sessi
       return res.end();
     }
     res.setHeader('Content-Type', 'text/html');
-    res.end(`<!doctype html><title>Page ${req.url}</title><h1>Page ${req.url}</h1><a href="/">Home</a>`);
+    const reply = () => res.end(`<!doctype html><title>Page ${req.url}</title><h1>Page ${req.url}</h1><a href="/">Home</a>`);
+    if (req.url === '/slow') setTimeout(reply, 5500);
+    else reply();
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -431,7 +433,7 @@ test('several Pi sessions share one Chrome pairing but Pi-opened tabs stay sessi
   for (const session of [alpha, beta]) {
     assert.ok(!(await session.request('tabs')).some((tab) => tab.tabId === tabC));
     await assert.rejects(session.request('read', { tabId: tabC }), /not shared/);
-    await assert.rejects(session.request('open', { url: `${base}/d` }), /Approve .* in the Pi Browser popup/);
+    await assert.rejects(session.request('open', { url: `${base}/d` }), /Approve .* in Pi Browser settings/);
   }
 
   // A session that joins later sees the tabs already shared.
@@ -441,15 +443,28 @@ test('several Pi sessions share one Chrome pairing but Pi-opened tabs stay sessi
   assert.equal(gamma.mode, 'client');
   assert.deepEqual((await gamma.request('tabs')).map((tab) => tab.tabId), [tabA, tabB]);
 
-  // Approve one site in the popup, then use two new tabs without sharing them by hand.
-  await popup.locator('#open-url').fill(base);
-  await popup.locator('#allow-open').click();
-  await popup.waitForFunction((origin) => document.querySelector('#approved-sites').textContent.includes(origin), base,
-    { timeout: 5000 }).catch(async (error) => { throw new Error(`${error.message} — ${await popup.locator('#open-error').textContent()}`); });
+  // Use the popup entry point, but approve in the persistent settings tab.
+  const settingsReady = context.waitForEvent('page');
+  await popup.locator('#manage-sites').click();
+  const settings = await settingsReady;
+  await settings.waitForURL(`chrome-extension://${id}/sites.html`);
+  await settings.locator('#open-url').fill(base);
+  await settings.locator('#allow-open').click();
+  await settings.waitForFunction((origin) => document.querySelector('#approved-sites').textContent.includes(origin), base,
+    { timeout: 5000 }).catch(async (error) => { throw new Error(`${error.message} — ${await settings.locator('#open-error').textContent()}`); });
   await assert.rejects(alpha.request('open', { url: 'chrome://settings' }), /Only HTTP/);
   await assert.rejects(alpha.request('open', { url: 'http://user:pass@127.0.0.1/' }), /without credentials/);
   await assert.rejects(alpha.request('open', { url: 'http://127.0.0.1:1/' }), /Approve/);
+  // A slow open must not block other opens or tab listings across sessions.
+  let slowSettled = false;
+  const slow = alpha.request('open', { url: `${base}/slow` }).finally(() => { slowSettled = true; });
+  void slow.catch(() => {});
+  assert.deepEqual((await beta.request('tabs')).map(({ tabId }) => tabId), [tabA, tabB]);
   const ownA = await alpha.request('open', { url: `${base}/pi-a` });
+  assert.equal(slowSettled, false);
+  const ownSlow = await slow;
+  assert.equal(ownSlow.status, 'opened');
+  await ok({ type: 'revoke', tabId: ownSlow.tabId });
   const ownB = await alpha.request('open', { url: `${base}/pi-b` });
   const clientOwned = await beta.request('open', { url: `${base}/pi-client` });
   assert.equal(ownA.status, 'opened');
@@ -471,28 +486,35 @@ test('several Pi sessions share one Chrome pairing but Pi-opened tabs stay sessi
   await ok({ type: 'revoke', tabId: ownA.tabId });
   await assert.rejects(alpha.request('read', { tabId: ownA.tabId }), /not shared/);
 
-  // When a session ends, shared tabs stay shared with the others.
-  await beta.stop();
-  await popup.waitForFunction(() => chrome.runtime.sendMessage({ type: 'status' })
-    .then((state) => state.result.sessions.length === 2), null, { timeout: 5000 });
-  const afterBeta = await ok({ type: 'status' });
-  assert.deepEqual(afterBeta.shares, [tabA, tabB, ownB.tabId]);
-  assert.deepEqual(afterBeta.openedTabs, [ownB.tabId]);
-  assert.ok(await tabIdOf(`${base}/pi-client`), 'Ending the owning session leaves the tab open in Chrome');
-  assert.equal(await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), tabB), 'ON');
-  assert.match((await alpha.request('read', { tabId: tabB })).title, /Page \/b/);
-  await popup.reload();
-  await popup.waitForFunction(() => document.getElementById('status').textContent.includes('2 session(s)'));
-
-  // When the hub's session exits, another takes the port over and the shares carry on.
+  // Deliberately delay beta's rejoin until Chrome pairs with the new hub.
+  const retryBeta = beta.scheduleRetry.bind(beta);
+  beta.scheduleRetry = () => {};
   assert.equal(alpha.mode, 'hub');
   await alpha.stop();
   const until = Date.now() + 15_000;
-  while (!(gamma.mode === 'hub' && gamma.browserReady()) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
+  while (!(gamma.mode === 'hub' && gamma.browserReady()) && Date.now() < until) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
   assert.equal(gamma.mode, 'hub');
   assert.ok(gamma.browserReady(), 'Chrome must reconnect to the new hub');
-  assert.deepEqual((await gamma.request('tabs')).map((tab) => tab.tabId), [tabA, tabB]);
+  assert.deepEqual((await gamma.request('tabs')).map(({ tabId }) => tabId), [tabA, tabB]);
+  await assert.rejects(gamma.request('read', { tabId: clientOwned.tabId }), /not shared/);
+  beta.scheduleRetry = retryBeta;
+  await beta.start();
+  assert.match((await beta.request('read', { tabId: clientOwned.tabId })).title, /Page \/pi-client/);
+  await beta.stop();
+  await popup.waitForFunction((tabId) => chrome.runtime.sendMessage({ type: 'status' })
+    .then(({ result }) => !result.shares.includes(tabId)), clientOwned.tabId);
+  assert.ok(await tabIdOf(`${base}/pi-client`), 'Ending the owning session leaves the tab open in Chrome');
+  await popup.waitForFunction((tabId) => chrome.runtime.sendMessage({ type: 'status' })
+    .then(({ result }) => !result.shares.includes(tabId)), ownB.tabId);
+  assert.ok(await tabIdOf(`${base}/pi-b`), 'An owner that does not rejoin loses access');
+  const gammaOwn = await gamma.request('open', { url: `${base}/pi-gamma` });
+  await settings.locator('#clear-open').click();
+  await settings.getByText('No approved sites.').waitFor();
+  await assert.rejects(gamma.request('read', { tabId: gammaOwn.tabId }), /not shared/);
+  assert.deepEqual((await gamma.request('tabs')).map(({ tabId }) => tabId), [tabA, tabB]);
   assert.match((await gamma.request('read', { tabId: tabA })).title, /Page \/a/);
-  assert.deepEqual((await ok({ type: 'status' })).shares, [tabA, tabB]);
-  assert.ok(await tabIdOf(`${base}/pi-b`), 'Hub handover drops the old session’s access, not the tab');
+  assert.equal(await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), tabB), 'ON');
+  assert.equal(await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), gammaOwn.tabId), '');
 });
