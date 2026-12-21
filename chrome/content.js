@@ -2,6 +2,9 @@
   // executeScript may run this file again after same-document navigation.
   if (globalThis.__piBrowserInstalled) return;
   globalThis.__piBrowserInstalled = true;
+  // randomUUID is secure-context-only, but snapshot IDs are also needed on HTTP.
+  const snapshotID = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (byte) => byte.toString(16).padStart(2, '0')).join('');
   let snapshot;
   let evidenceSnapshot;
   const invalidate = () => { snapshot = undefined; evidenceSnapshot = undefined; };
@@ -109,7 +112,7 @@
     const body = mode === 'candidates' ? { text: '', truncated: false } : textOf(readableRoot, CLIENT_TEXT_MAX);
     if (location.href.length > 8192) throw new Error('Page URL exceeds snapshot budget');
     const page = {
-      snapshotId: crypto.randomUUID(), url: location.href, title: clean(document.title, 300),
+      snapshotId: snapshotID(), url: location.href, title: clean(document.title, 300),
       text: body.text, textTruncated: body.truncated, links, linksTruncated,
     };
     snapshot = { page, elements, grantId, created: Date.now() };
@@ -157,7 +160,7 @@
       }
       // Lexical relevance is an ordering, not an exclusion: every captured span is pageable.
       passages.sort((a, b) => overlap(wanted, b.text) - overlap(wanted, a.text) || a.start - b.start);
-      source = evidenceSnapshot = { id: crypto.randomUUID(), grantId: args.grantId,
+      source = evidenceSnapshot = { id: snapshotID(), grantId: args.grantId,
         url: location.href, title: clean(document.title, 300), observedAt: Date.now(),
         question: args.question, claim: args.claim, passages, textTruncated: body.truncated };
     }
