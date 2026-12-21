@@ -1,11 +1,13 @@
+import { openURL, sitePermission } from './open-sites.js';
+
 let socket = null;
 let connected = false;
 let heartbeat;
 let reconnectTimer;
 let reconnectDelay = 1000;
 let pairingProfile = null;
-// tabId -> { origin, id }. Only tabs the user shares from the popup are usable,
-// and every connected Pi session may use every shared tab.
+// tabId -> { origin, id, owner? }. Manual shares are visible to all; opened tabs belong to one Pi session.
+const openSites = new Set();
 const shared = new Map();
 // Pi sessions connected through the bridge, as announced by the port owner. Shown in the popup.
 let sessions = [];
@@ -28,12 +30,18 @@ function forgetPairing() {
   void chrome.alarms.clear(RECONNECT_ALARM);
   disconnect();
 }
-const status = () => ({ connected, paired: Boolean(pairingProfile), shares: [...shared.keys()],
+const status = () => ({ connected, paired: Boolean(pairingProfile), shares: [...shared.keys()], openSites: [...openSites],
+  openedTabs: [...shared].filter(([, grant]) => grant.owner).map(([id]) => id),
   sessions: sessions.map((session) => ({ ...session })) });
 const validSessions = (list) => (Array.isArray(list) ? list.slice(0, 32) : [])
   .filter((item) => SESSION.test(item?.id ?? '') && typeof item.label === 'string')
   .map(({ id, label }) => ({ id, label: label.slice(0, 100) }));
 
+function setSessions(next) {
+  sessions = validSessions(next);
+  const owners = new Set(sessions.map(({ id }) => id));
+  for (const [tabId, grant] of shared) if (grant.owner && !owners.has(grant.owner)) dropTab(tabId);
+}
 const badge = (tabId, text) => chrome.action.setBadgeText({ tabId, text }).catch(() => {});
 const persist = () => chrome.storage.session.set({ shares: [...shared.keys()] });
 
@@ -106,7 +114,7 @@ async function pair(port, token, { automatic = false } = {}) {
         connected = true;
         reconnectDelay = 1000;
         pairingProfile = { port, token };
-        sessions = validSessions(message.sessions);
+        setSessions(message.sessions);
         clearTimeout(timer);
         heartbeat = setInterval(() => {
           if (Date.now() - lastPong > 45_000) { disconnect({ reconnect: true, keepShares: true }); return; }
@@ -123,7 +131,7 @@ async function pair(port, token, { automatic = false } = {}) {
       } else if (paired && message.type === 'pong') {
         lastPong = Date.now();
       } else if (paired && message.type === 'sessions') {
-        sessions = validSessions(message.sessions);
+        setSessions(message.sessions);
       } else if (paired && message.type === 'revoke') {
         forgetPairing();
       } else if (paired && message.type === 'command') {
@@ -147,10 +155,11 @@ function check(request, ws) {
     throw new Error('Request cancelled, disconnected or expired');
   }
 }
-async function approvedTab(tabId, grant) {
+async function approvedTab(tabId, grant, sessionId) {
   const current = shared.get(tabId);
   if (grant && current !== grant) throw new Error('Tab sharing revoked');
   if (!current) throw new Error('Tab not shared. Share it from the Pi Browser popup first.');
+  if (current.owner && current.owner !== sessionId) throw new Error('Tab not shared with this Pi session.');
   const tab = await chrome.tabs.get(tabId);
   if (!tab.url) throw new Error('Tab has no usable URL');
   let url;
@@ -161,13 +170,15 @@ async function approvedTab(tabId, grant) {
     dropTab(tabId);
     throw new Error('Tab moved to another site, so it is no longer shared. Share it again from the Pi Browser popup.');
   }
+  if (current.owner && !(await canOpen(url))) throw new Error('Site approval was revoked.');
+  if (shared.get(tabId) !== current) throw new Error('Tab sharing revoked');
   return { tab, grant: current };
 }
 async function dom(tabId, grant, type, args, request, ws) {
-  const initial = await approvedTab(tabId, grant);
+  const initial = await approvedTab(tabId, grant, request.sessionId);
   check(request, ws);
   await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
-  const current = await approvedTab(tabId, initial.grant);
+  const current = await approvedTab(tabId, initial.grant, request.sessionId);
   check(request, ws);
   const response = await chrome.tabs.sendMessage(tabId, {
     ...args, type, grantId: current.grant.id, origin: current.grant.origin, expiresAt: request.expiresAt,
@@ -191,24 +202,70 @@ async function observeAfterClick(tabId, grant, request, ws) {
   await new Promise((resolve) => setTimeout(resolve, 250));
   const until = Math.min(Date.now() + 5000, request.expiresAt);
   while (Date.now() < until) {
-    const { tab } = await approvedTab(tabId, grant);
+    const { tab } = await approvedTab(tabId, grant, request.sessionId);
     check(request, ws);
     if (tab.status === 'complete') return dom(tabId, grant, 'dom_summary', {}, request, ws);
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error('Page still loading; read it again later');
 }
-async function listTabs() {
+async function canOpen(url) {
+  return openSites.has(url.origin) && await chrome.permissions.contains(sitePermission(url)) && openSites.has(url.origin);
+}
+function checkOwner(request) {
+  if (!sessions.some(({ id }) => id === request.sessionId)) throw new Error('Opening a tab requires a current Pi session.');
+}
+async function openTab(value, request, ws) {
+  const url = openURL(value);
+  checkOwner(request);
+  if (!(await canOpen(url))) throw new Error(`Approve ${url.origin} under “Sites Pi can open” in the Pi Browser popup first.`);
+  check(request, ws);
+  checkOwner(request);
+  if (shared.size >= 254) throw new Error('At most 254 tabs can be in use');
+  const created = await chrome.tabs.create({ url: url.href, active: false });
+  if (!Number.isSafeInteger(created.id)) throw new Error('Chrome did not return a tab ID');
+  const tabId = created.id;
+  try {
+    check(request, ws);
+    const tab = await waitForComplete(tabId, request, ws);
+    if (tabOrigin(tab.url) !== url.origin) {
+      return { status: 'opened_not_shared', reason: 'Tab left the approved site while loading.' };
+    }
+    if (!(await canOpen(url))) throw new Error('Site approval was revoked.');
+    check(request, ws);
+    checkOwner(request);
+    if (shared.size >= 254) throw new Error('At most 254 tabs can be in use');
+    if (shared.has(tabId)) throw new Error('Tab sharing changed while opening; check browser_tabs.');
+    shared.set(tabId, { origin: url.origin, id: crypto.randomUUID(), owner: request.sessionId });
+    void badge(tabId, 'PI');
+    void persist();
+    return { status: 'opened', ...tabEntry(tab) };
+  } catch (error) {
+    // Don't retry a side effect. A slow page can stay open, but never gets a grant.
+    if (!connected || socket !== ws || request.cancelled || !sessions.some(({ id }) => id === request.sessionId)) {
+      // Only remove the tab we created, unless the user has since explicitly shared it.
+      if (!shared.has(tabId)) await chrome.tabs.remove(tabId).catch(() => {});
+    }
+    throw new Error(`Tab was opened but not shared: ${error.message}`);
+  }
+}
+function tabOrigin(value) {
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.origin;
+  } catch { /* An empty or invalid URL never grants access. */ }
+}
+const tabEntry = (tab) => ({ tabId: tab.id, title: (tab.title ?? '').slice(0, 300), url: tab.url.slice(0, 2048) });
+async function listTabs(sessionId) {
   const tabs = await chrome.tabs.query({});
   const result = [];
   for (const tab of tabs) {
     if (!Number.isSafeInteger(tab.id) || !tab.url) continue;
-    let origin;
-    try { origin = new URL(tab.url).origin; } catch { continue; }
+    const origin = tabOrigin(tab.url);
     const explicit = shared.get(tab.id);
-    if (explicit && explicit.origin === origin) {
-      result.push({ tabId: tab.id, title: (tab.title ?? '').slice(0, 300), url: tab.url.slice(0, 2048) });
-    }
+    if (!explicit || explicit.origin !== origin || (explicit.owner && explicit.owner !== sessionId)) continue;
+    if (explicit.owner && !(await canOpen(new URL(tab.url)))) continue;
+    if (shared.get(tab.id) === explicit) result.push(tabEntry(tab));
   }
   return result;
 }
@@ -216,8 +273,9 @@ async function run(message, request, ws) {
   await ready;
   check(request, ws);
   const { op, args = {} } = message;
+  if (op === 'open') return openTab(args.url, request, ws);
   if (op === 'tabs') {
-    const tabs = await listTabs();
+    const tabs = await listTabs(request.sessionId);
     check(request, ws);
     return tabs;
   }
@@ -240,7 +298,7 @@ async function run(message, request, ws) {
   }
   const clicked = await dom(tabId, grant, 'dom_click', { snapshotId: args.snapshotId, candidateId: args.candidateId, approved: true }, request, ws);
   try {
-    return { ...clicked, page: await observeAfterClick(tabId, shared.get(tabId), request, ws) };
+    return { ...clicked, page: await observeAfterClick(tabId, grant, request, ws) };
   } catch (error) {
     return { ...clicked, observationError: error.message };
   }
@@ -248,7 +306,7 @@ async function run(message, request, ws) {
 async function execute(message, ws) {
   if (typeof message.id !== 'string' || requests.has(message.id) ||
       !Number.isFinite(message.expiresAt) || message.expiresAt > Date.now() + 30_000) return;
-  const request = { expiresAt: message.expiresAt, cancelled: false };
+  const request = { expiresAt: message.expiresAt, cancelled: false, sessionId: message.sessionId };
   requests.set(message.id, request);
   const key = message.args?.tabId ?? 'tabs';
   const work = (queues.get(key) ?? Promise.resolve()).catch(() => {}).then(() => run(message, request, ws));
@@ -272,15 +330,27 @@ const ready = (async () => {
   const { shares = [] } = await chrome.storage.session.get('shares');
   await Promise.all(shares.map((id) => badge(id, '')));
   await chrome.storage.session.clear();
-  const stored = await chrome.storage.local.get('pairing');
+  const stored = await chrome.storage.local.get(['pairing', 'openSites']);
   if (controlEpoch === startupEpoch && stored.pairing && Number.isInteger(stored.pairing.port) && TOKEN.test(stored.pairing.token ?? '')) {
     pairingProfile = { port: stored.pairing.port, token: stored.pairing.token };
   }
   // Older versions kept an allowed-sites list and Chrome site permissions for it.
-  // Nothing uses either now, so forget both rather than leave access behind.
+  // Keep only current, explicit open-site approvals; never reuse an old broader grant.
   await chrome.storage.local.remove('policies');
   const { origins = [] } = await chrome.permissions.getAll();
-  if (origins.length) await chrome.permissions.remove({ origins }).catch(() => {});
+  const retained = new Set();
+  for (const origin of Array.isArray(stored.openSites) ? stored.openSites : []) {
+    try {
+      const url = openURL(origin);
+      const [pattern] = sitePermission(url).origins;
+      if (origin === url.origin && origins.includes(pattern)) {
+        retained.add(pattern);
+        openSites.add(origin);
+      }
+    } catch { /* Invalid persisted approvals are ignored. */ }
+  }
+  const stale = origins.filter((pattern) => !retained.has(pattern));
+  if (stale.length) await chrome.permissions.remove({ origins: stale }).catch(() => {});
   await chrome.action.setBadgeBackgroundColor({ color: '#b42318' });
   if (pairingProfile) {
     await ensureReconnectAlarm();
@@ -311,14 +381,26 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (message?.type === 'status') { scheduleReconnect(0); return status(); }
     if (epoch !== controlEpoch) throw new Error('Popup request cancelled by disconnect; try again');
     if (message?.type === 'pair') await pair(message.port, message.token);
-    else if (message?.type === 'share') {
+    else if (message?.type === 'allow_open_site') {
+      const url = openURL(message.origin);
+      if (!(await chrome.permissions.contains(sitePermission(url)))) throw new Error('Chrome did not grant site access.');
+      if (epoch !== controlEpoch) throw new Error('Site approval interrupted by disconnect; try again.');
+      openSites.add(url.origin);
+      await chrome.storage.local.set({ openSites: [...openSites] });
+    } else if (message?.type === 'clear_open_sites') {
+      openSites.clear();
+      for (const [id, grant] of shared) if (grant.owner) dropTab(id);
+      await chrome.storage.local.set({ openSites: [] });
+      const { origins } = await chrome.permissions.getAll();
+      if (origins?.length) await chrome.permissions.remove({ origins });
+    } else if (message?.type === 'share') {
       if (!connected) throw new Error('Pair with Pi before sharing a tab');
       const tab = await chrome.tabs.get(message.tabId);
       const url = new URL(tab.url);
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Only ordinary HTTP(S) tabs can be shared');
       if (shared.size >= 254 && !shared.has(tab.id)) throw new Error('At most 254 tabs can be shared');
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
-      if (!connected) throw new Error('Disconnected while sharing');
+      if (!connected || epoch !== controlEpoch) throw new Error('Disconnected while sharing');
       shared.set(tab.id, { origin: url.origin, id: crypto.randomUUID() });
       await badge(tab.id, 'ON');
       await persist();
@@ -330,13 +412,19 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   work.then((result) => reply({ result }), (error) => reply({ error: error.message }));
   return true;
 });
+chrome.permissions.onRemoved.addListener(({ origins }) => {
+  const removed = new Set(origins ?? []);
+  const revoked = [...openSites].filter((origin) => removed.has(sitePermission(new URL(origin)).origins[0]));
+  if (!revoked.length) return;
+  for (const origin of revoked) openSites.delete(origin);
+  for (const [id, grant] of shared) if (grant.owner && !openSites.has(grant.origin)) dropTab(id);
+  void chrome.storage.local.set({ openSites: [...openSites] });
+});
 chrome.tabs.onRemoved.addListener((id) => dropTab(id));
 chrome.tabs.onUpdated.addListener((id, change) => {
   const grant = shared.get(id);
   if (grant && change.url) {
-    let origin;
-    try { origin = new URL(change.url).origin; } catch { dropTab(id); return; }
-    if (origin !== grant.origin) dropTab(id);
+    if (tabOrigin(change.url) !== grant.origin) dropTab(id);
   }
 });
 chrome.runtime.onSuspend.addListener(() => disconnect());

@@ -29,7 +29,7 @@ test('Pi starts a persistent bridge; explicit pairing and shutdown clean up', as
     registerCommand: (name, command) => commands.set(name, command),
     on: (name, handler) => events.set(name, handler),
   });
-  assert.deepEqual([...tools.keys()], ['browser_tabs', 'browser_find_tab', 'browser_read', 'browser_query', 'browser_follow_link']);
+  assert.deepEqual([...tools.keys()], ['browser_open', 'browser_tabs', 'browser_find_tab', 'browser_read', 'browser_query', 'browser_follow_link']);
   await assert.rejects(readFile(process.env.PI_BROWSER_STATE_PATH), { code: 'ENOENT' });
   await assert.rejects(tools.get('browser_tabs').execute('1', {}, undefined), /disconnected/);
   await assert.rejects(commands.get('browser').handler('', { hasUI: false }), /user interface/);
@@ -52,8 +52,18 @@ test('Pi starts a persistent bridge; explicit pairing and shutdown clean up', as
       title: 'TITLE-DO-NOT-ECHO', observedAt: Date.now(), cursor: 0, nextCursor: null,
       totalPassages: 0, textTruncated: false, passages: [] }
       : command.op === 'query_validate' ? { snapshotId: 'fixture-query' } : [];
+    if (command.op === 'open') {
+      assert.equal(command.args.url, 'https://example.com/');
+      assert.match(command.sessionId, /^[a-f0-9-]+$/);
+      ws.send(JSON.stringify({ type: 'result', id: command.id,
+        result: { status: 'opened', url: command.args.url, tabId: 7, title: 'Example' } }));
+      return;
+    }
     ws.send(JSON.stringify({ type: 'result', id: command.id, result }));
   });
+  const opened = await tools.get('browser_open').execute('open', { url: 'https://example.com/' }, undefined);
+  assert.deepEqual(opened.structuredContent, { status: 'opened', url: 'https://example.com/', tabId: 7, title: 'Example' });
+  assert.equal(tools.get('browser_open').annotations.readOnlyHint, false);
   const result = await tools.get('browser_tabs').execute('1', {}, undefined);
   assert.deepEqual(JSON.parse(result.content[0].text), { tabs: [], more: 0 });
   assert.doesNotMatch(JSON.stringify(result), new RegExp(token));
