@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, cp, rm } from 'node:fs/promises';
+import { mkdtemp, cp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
@@ -325,9 +325,9 @@ test('MV3 bridge → shared tabs → DOM → Jev selection → approved click, w
   const checkPopup = await context.newPage();
   await checkPopup.goto(`chrome-extension://${id}/popup.html`);
   const restarted = await checkPopup.evaluate(() => chrome.runtime.sendMessage({ type: 'status' }));
-  assert.deepEqual(restarted.result, { connected: true, paired: true, shares: [], sessions: [{ id: bridge.session, label: bridge.label }] });
+  assert.deepEqual(restarted.result, { connected: true, paired: true, shares: [], openSites: [], openedTabs: [], sessions: [{ id: bridge.session, label: bridge.label }] });
   assert.equal(await checkPopup.locator('#pairing').isVisible(), false);
-  // A worker restart drops shares; there is no site list to bring them back.
+  // A worker restart drops tab grants.
   assert.deepEqual(await bridge.request('tabs'), []);
 
   // Restart the entire browser using the same profile, not just Pi's socket.
@@ -349,8 +349,14 @@ test('MV3 bridge → shared tabs → DOM → Jev selection → approved click, w
   assert.equal(bridge.peer, null);
 });
 
-test('several Pi sessions share one Chrome pairing, and every session can use every shared tab', { timeout: 60_000 }, async (t) => {
+test('several Pi sessions share one Chrome pairing but Pi-opened tabs stay session-owned', { timeout: 60_000 }, async (t) => {
+  const other = createServer((_req, res) => res.end('Private redirect target')).listen(0, '127.0.0.1');
+  await once(other, 'listening');
   const server = createServer((req, res) => {
+    if (req.url === '/redirect') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${other.address().port}/private` });
+      return res.end();
+    }
     res.setHeader('Content-Type', 'text/html');
     res.end(`<!doctype html><title>Page ${req.url}</title><h1>Page ${req.url}</h1><a href="/">Home</a>`);
   }).listen(0, '127.0.0.1');
@@ -359,6 +365,12 @@ test('several Pi sessions share one Chrome pairing, and every session can use ev
   const temp = await mkdtemp(join(tmpdir(), 'pi-browser-sessions-'));
   const extension = join(temp, 'chrome');
   await cp(resolve('chrome'), extension, { recursive: true });
+  // Headless Chromium cannot accept a native extension permissions dialog.
+  // Pregrant only localhost in this fixture copy, not in the shipped manifest.
+  const manifestPath = join(extension, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  manifest.host_permissions = ['http://127.0.0.1/*'];
+  await writeFile(manifestPath, JSON.stringify(manifest));
   const statePath = join(temp, 'credentials.json');
   const alpha = new Bridge({ persistent: true, statePath, port: 0, label: 'alpha' });
   const beta = new Bridge({ persistent: true, statePath, port: 0, label: 'beta' });
@@ -367,7 +379,7 @@ test('several Pi sessions share one Chrome pairing, and every session can use ev
     await context?.close();
     await beta.stop();
     await alpha.stop();
-    await new Promise((resolve) => server.close(resolve));
+    await Promise.all([server, other].map((s) => new Promise((resolve) => s.close(resolve))));
     await rm(temp, { recursive: true, force: true });
   });
   await alpha.start();
@@ -415,11 +427,11 @@ test('several Pi sessions share one Chrome pairing, and every session can use ev
   assert.match((await alpha.request('read', { tabId: tabB })).title, /Page \/b/);
   assert.equal((await alpha.request('candidates', { tabId: tabB, goal: 'Home' })).candidates[0].label, 'Home');
 
-  // A tab on the same site that nobody shared is usable by no session, and Pi can't open tabs.
+  // An existing unshared tab stays private and new tabs require explicit site approval.
   for (const session of [alpha, beta]) {
     assert.ok(!(await session.request('tabs')).some((tab) => tab.tabId === tabC));
     await assert.rejects(session.request('read', { tabId: tabC }), /not shared/);
-    await assert.rejects(session.request('open', { url: `${base}/d` }), /Invalid tab ID|Unsupported/);
+    await assert.rejects(session.request('open', { url: `${base}/d` }), /Approve .* in the Pi Browser popup/);
   }
 
   // A session that joins later sees the tabs already shared.
@@ -429,11 +441,44 @@ test('several Pi sessions share one Chrome pairing, and every session can use ev
   assert.equal(gamma.mode, 'client');
   assert.deepEqual((await gamma.request('tabs')).map((tab) => tab.tabId), [tabA, tabB]);
 
+  // Approve one site in the popup, then use two new tabs without sharing them by hand.
+  await popup.locator('#open-url').fill(base);
+  await popup.locator('#allow-open').click();
+  await popup.waitForFunction((origin) => document.querySelector('#approved-sites').textContent.includes(origin), base,
+    { timeout: 5000 }).catch(async (error) => { throw new Error(`${error.message} — ${await popup.locator('#open-error').textContent()}`); });
+  await assert.rejects(alpha.request('open', { url: 'chrome://settings' }), /Only HTTP/);
+  await assert.rejects(alpha.request('open', { url: 'http://user:pass@127.0.0.1/' }), /without credentials/);
+  await assert.rejects(alpha.request('open', { url: 'http://127.0.0.1:1/' }), /Approve/);
+  const ownA = await alpha.request('open', { url: `${base}/pi-a` });
+  const ownB = await alpha.request('open', { url: `${base}/pi-b` });
+  const clientOwned = await beta.request('open', { url: `${base}/pi-client` });
+  assert.equal(ownA.status, 'opened');
+  assert.equal(ownB.status, 'opened');
+  assert.match((await alpha.request('read', { tabId: ownA.tabId })).title, /Page \/pi-a/);
+  assert.match((await alpha.request('read', { tabId: ownB.tabId })).title, /Page \/pi-b/);
+  assert.match((await beta.request('read', { tabId: clientOwned.tabId })).title, /Page \/pi-client/);
+  assert.deepEqual((await alpha.request('tabs')).map(({ tabId }) => tabId), [tabA, tabB, ownA.tabId, ownB.tabId]);
+  assert.deepEqual((await beta.request('tabs')).map(({ tabId }) => tabId), [tabA, tabB, clientOwned.tabId]);
+  assert.deepEqual((await gamma.request('tabs')).map(({ tabId }) => tabId), [tabA, tabB]);
+  await assert.rejects(beta.request('read', { tabId: ownA.tabId }), /not shared/);
+  await assert.rejects(alpha.request('read', { tabId: clientOwned.tabId }), /not shared/);
+  await assert.rejects(alpha.request('read', { tabId: tabC }), /not shared/);
+  const redirect = await alpha.request('open', { url: `${base}/redirect` });
+  assert.deepEqual(redirect, { status: 'opened_not_shared', reason: 'Tab left the approved site while loading.' });
+  assert.deepEqual((await alpha.request('tabs')).map(({ tabId }) => tabId), [tabA, tabB, ownA.tabId, ownB.tabId]);
+  // Underlying Chrome permission alone is insufficient to access an existing tab.
+  assert.equal(await canInject(worker, tabC), true);
+  await ok({ type: 'revoke', tabId: ownA.tabId });
+  await assert.rejects(alpha.request('read', { tabId: ownA.tabId }), /not shared/);
+
   // When a session ends, shared tabs stay shared with the others.
   await beta.stop();
   await popup.waitForFunction(() => chrome.runtime.sendMessage({ type: 'status' })
     .then((state) => state.result.sessions.length === 2), null, { timeout: 5000 });
-  assert.deepEqual((await ok({ type: 'status' })).shares, [tabA, tabB]);
+  const afterBeta = await ok({ type: 'status' });
+  assert.deepEqual(afterBeta.shares, [tabA, tabB, ownB.tabId]);
+  assert.deepEqual(afterBeta.openedTabs, [ownB.tabId]);
+  assert.ok(await tabIdOf(`${base}/pi-client`), 'Ending the owning session leaves the tab open in Chrome');
   assert.equal(await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), tabB), 'ON');
   assert.match((await alpha.request('read', { tabId: tabB })).title, /Page \/b/);
   await popup.reload();
@@ -449,4 +494,5 @@ test('several Pi sessions share one Chrome pairing, and every session can use ev
   assert.deepEqual((await gamma.request('tabs')).map((tab) => tab.tabId), [tabA, tabB]);
   assert.match((await gamma.request('read', { tabId: tabA })).title, /Page \/a/);
   assert.deepEqual((await ok({ type: 'status' })).shares, [tabA, tabB]);
+  assert.ok(await tabIdOf(`${base}/pi-b`), 'Hub handover drops the old session’s access, not the tab');
 });

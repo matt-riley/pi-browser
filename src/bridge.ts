@@ -234,7 +234,7 @@ export class Bridge {
             return true;
           }
           this.routes.set(id, ws);
-          send(this.peer, { type: 'command', id, op: message.op, args: message.args, expiresAt: message.expiresAt });
+          send(this.peer, { type: 'command', id, op: message.op, args: message.args, expiresAt: message.expiresAt, sessionId: this.sessions.get(ws)?.id });
           return true;
         }
         if (message?.type === 'cancel' && typeof message.id === 'string') {
@@ -353,7 +353,7 @@ export class Bridge {
         reject: (error) => finish(reject, error),
       });
       signal?.addEventListener('abort', abort, { once: true });
-      target.send(JSON.stringify({ type: 'command', id, op, args, expiresAt: Date.now() + timeout }));
+      target.send(JSON.stringify({ type: 'command', id, op, args, expiresAt: Date.now() + timeout, sessionId: this.session }));
     });
   }
 

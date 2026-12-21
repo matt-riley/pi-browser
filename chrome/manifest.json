@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Pi Browser",
   "version": "1.0.0",
-  "description": "Share individual tabs with Pi for DOM-first, Jev-guided navigation.",
+  "description": "Share tabs or let Pi open its own tabs for DOM-first, Jev-guided navigation.",
   "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",

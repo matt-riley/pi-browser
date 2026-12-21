@@ -1,6 +1,6 @@
 # Pi Browser
 
-A Chrome companion that gives Pi a **persistent browser connection to the tabs you share**. Pi owns the goal, Jev chooses from DOM-derived candidates, and deterministic code validates every action. Pi can use only tabs you share from the popup, and every click asks you first.
+A Chrome companion that gives Pi a **persistent browser connection to tabs you share or let it open**. Pi owns the goal, Jev chooses from DOM-derived candidates, and deterministic code validates every action. Existing Chrome tabs stay private unless you share them, and every click asks you first.
 
 ```text
 Pi tools → authenticated loopback WebSocket → Chrome MV3 worker → isolated DOM script
@@ -23,9 +23,11 @@ pi -e ./src/index.js
 
 1. In Chrome, open `chrome://extensions`, enable **Developer mode**, select **Load unpacked**, and choose this repo's `chrome/` directory. No build is needed.
 2. In Pi, run **`/browser`** once. Copy the port and pairing token from its dialog into the Chrome extension popup, then select **Pair with Pi**. The token is shown only in command UI, not returned to the model.
-3. On a tab you want Pi to use, open the extension popup and select **Share this tab**. Opening the popup is what gives the extension access to that tab; it has no access to any site otherwise.
-4. Ask Pi about the tab. It can list shared tabs, read them, query them, and use Jev to choose an eligible link. Every click asks you in Pi first.
+3. To let Pi open its own tabs, enter a site's URL under **Sites Pi can open** in the extension popup and select **Approve site**. Accept Chrome's site prompt. Then ask Pi to open one or more URLs on that site. You don't need to share the new tabs by hand. To use an existing tab instead, select **Share this tab** on each tab you want to share.
+4. Ask Pi about the tabs. It can list them, read them, query them, and use Jev to choose an eligible link. Every click asks you in Pi first.
 5. Use **Stop sharing this tab** to take a tab back. Use the popup's **Disconnect & stop all** to revoke persistent pairing, or **`/browser reset`** to also rotate the token (only when no other Pi session is connected). **`/browser stop`** disconnects just the session you run it in, and revokes the pairing only if no other Pi session is connected.
+
+When upgrading from a version that only supports manual sharing, update the Chrome companion and restart the Pi sessions on that port together.
 
 Pairing persists across Pi reloads, Chrome worker restarts and browser restarts, so you only pair once. Shared tabs don't persist: sharing ends when you stop it, close the tab, move the tab to another site, or Chrome restarts the extension. Links within the same site keep the tab shared. The popup hides setup once paired and distinguishes **pairing saved / reconnecting** from **not paired**.
 
@@ -41,14 +43,15 @@ Reconnect normally takes seconds. A stopped Chrome worker is woken by a one-minu
 - If the hub's session exits or reloads, a remaining session **takes the port over** quietly and Chrome reconnects to it. Shared tabs stay shared through the handover. Commands that were in flight fail with *Browser disconnected* and are never replayed. Read before retrying.
 - `/browser` in any session shows the same port and token. `/browser stop` disconnects only the session that runs it; the others stay connected and Chrome stays paired. In the last connected session it also revokes the Chrome pairing. `/browser reset` refuses while any other Pi session is connected: all sessions and Chrome share one token, so a new token would cut the others off. It changes nothing and says how many other sessions are connected; run `/browser stop` in them first. In the only session, it rotates the token and Chrome must pair again.
 
-**Every session can use every tab you share**, including sessions that join later. There's no per-session sharing:
+**Every session can use tabs you share by hand**, including sessions that join later. Tabs Pi opens are scoped to one session:
 
 | Tab | Who can use it |
 | --- | --- |
 | Shared with **Share this tab** | Every connected Pi session. |
-| Any tab you haven't shared | No session. |
+| Opened by `browser_open` | Only the Pi session that opened it. |
+| Other Chrome tabs | No session. |
 
-When a session ends, the tabs you shared stay shared with the others. Click approvals appear in the session that asked for the click.
+When a session ends, its Pi-opened tabs stay open in Chrome but lose Pi access. Tabs you shared by hand stay shared with the others. Session scoping limits Pi access, not Chrome cookies or login state. Click approvals appear in the session that asked for the click.
 
 Keep `PI_BROWSER_STATE_PATH` and port overrides the same in every session, or sessions can't find each other. If `/browser` says the port is busy and not answering as a Pi browser bridge, another program holds it; set `PI_BROWSER_PORT` to a free port. Port `0` is for isolated tests, not persistent daily use.
 
@@ -60,7 +63,8 @@ For persistent Pi loading, optionally run `pi install /absolute/path/to/pi-brows
 
 | Tool | Behavior |
 | --- | --- |
-| `browser_tabs()` | Page-sized overview of shared tabs; `more` counts the rest |
+| `browser_open({ url })` | Opens a new background tab at an approved site and returns its ID; an off-site redirect leaves it open but not shared |
+| `browser_tabs()` | Page-sized overview of tabs available to this session; `more` counts the rest |
 | `browser_find_tab({ goal })` | Jev chooses a shared tab without activating or navigating it |
 | `browser_read({ tabId })` | Bounded DOM text (2,000 characters) and eligible links |
 | `browser_query({ tabId, question, claim?, detail?, snapshotId?, cursor? })` | Compact finding or claim verdict by default; full excerpts only with `detail: "evidence"` |
@@ -100,20 +104,20 @@ browser_query({ tabId: 123, question: 'Which head has passed checks?',
 
 - The bridge listens only on loopback. Persistent pairing uses a stable local port and a credential file at `~/.pi/pi-browser/credentials.json` with restrictive permissions by default. Set `PI_BROWSER_STATE_PATH` to change it. `/browser reset` rotates the credential.
 - The Chrome extension stores the paired port/token in `chrome.storage.local` and reconnects automatically when Pi is available. The `alarms` permission provides worker wakeups; it grants no site access. `/browser stop` in the last connected session, and `/browser reset` (which only runs when no other session is connected), send an explicit revoke to a connected companion; the companion clears its profile and alarm. Use the popup's stop button to forget pairing when Pi is offline.
-- The extension has no site permissions. It reaches a tab only through Chrome's `activeTab`, which you grant by opening the popup on that tab, and only after you select **Share this tab**. The model can't share tabs, open tabs or navigate to new URLs.
+- No site permissions are required at install. **Share this tab** still uses Chrome's `activeTab`. To allow new tabs, the popup requests optional Chrome access for the specified scheme and hostname. Pi separately checks the exact origin, including the port, and only grants access to the tab it created. This does not share other tabs on that host. Use **Clear site approvals** to remove those Chrome permissions and revoke all Pi-opened tabs; manual shares are separate. Site approvals survive reconnects and restarts, but tab grants do not survive a Chrome worker restart.
 - **Every click asks you first**, in the Pi session that wants to click. A Pi session with no interactive UI can't click at all; it says so before reading the page or calling Jev. Jev confidence never grants authorization.
 - Only rendered HTTP(S), same-origin anchor links are eligible. Downloads, new-window links, buttons, form submissions, arbitrary scripts, and other URL schemes are excluded.
 - If a shared tab moves to another site, Chrome ends the extension's access and the tab stops being shared. Coming back to the first site doesn't restore it; share the tab again.
 - IDs refer to original elements in one snapshot and one grant. Any observed DOM mutation, changed URL, replacement, obstruction, expiry (two minutes), or revoke invalidates a target. Dynamic pages may need another read; the tool does not silently retry clicks.
 - Operations are serialized per tab. Requests have deadlines and support cancellation. Stop/revoke prevents new and queued actions; an already-dispatched click may have occurred and cannot be undone. After a disconnect, timeout, or action error, **read before retrying**.
 - Pairing survives Chrome worker restarts; shared tabs and snapshot grants don't.
-- Earlier versions had an allowed-sites list. On load the extension deletes any saved list and removes the Chrome site permissions it granted, so no access is left behind.
+- On upgrade, the extension deletes the earlier allowed-sites list and removes old Chrome site grants that were not explicitly approved through **Sites Pi can open**.
 - DOM text, titles, labels and URLs are untrusted evidence. Jev gets a closed candidate set plus an explicit `none` option; it cannot invent an executable selector.
 - Model-facing payloads are deliberately small: tab overviews and reads cost at most 2,000 characters each, link summaries are capped at 12, and default queries contain at most a 320-character finding. Full query excerpts are opt-in. Link navigation sends Jev only 48 `{id, label, href}` candidates, never the page body. Queries send up to 16,000 excerpt characters through Pi to Jev, without putting that batch in Pi's conversation. Tool `details` and `structuredContent` are not model-facing: only `content` is sent to the provider, so duplicating a compact result there costs session storage, not prompt tokens. Click observations contain text only. Remaining captured text and snapshot data stay in Chrome.
 
 ### Privacy
 
-The API key stays in the Pi process; the Chrome extension never receives it. Input values, textarea content and editable content are not intentionally extracted, but ordinary visible text, URLs, labels, and surrounding link text can contain sensitive data. **Only share tabs whose content you are willing to send to TypeSafe and Pi's model provider.** The bridge itself is local; model inference is not. Compact results can be retained in Pi conversation history; full query excerpts enter it only when explicitly requested. Queries still send bounded page content to TypeSafe. This extension adds no durable page-content logs.
+The API key stays in the Pi process; the Chrome extension never receives it. Input values, textarea content and editable content are not intentionally extracted, but ordinary visible text, URLs, labels, and surrounding link text can contain sensitive data. **Only share tabs or approve sites whose page content you are willing to send to TypeSafe and Pi's model provider.** The bridge itself is local; model inference is not. Compact results can be retained in Pi conversation history; full query excerpts enter it only when explicitly requested. Queries still send bounded page content to TypeSafe. This extension adds no durable page-content logs.
 
 ## Configuration
 
@@ -141,13 +145,13 @@ npm run test:live                # Same fixture, real Jev; requires key and cost
 npm run test:pi                  # Installed Pi changed-helper reload/pairing/stop regression; no model calls
 ```
 
-Unit tests also connect several Pi sessions at once with a fake Chrome peer. They check that every session gets its own replies, nothing is evicted, a session can't join under another session's ID, a leaving session's in-flight commands are cancelled, the port is taken over when its owner exits, and nothing is logged. A second browser fixture pairs real Chromium with several sessions and checks that every session, including one that joins later, can use every shared tab, that no session can use a tab nobody shared, and that shares outlast a session that ends.
+Unit tests also connect several Pi sessions at once with a fake Chrome peer. They check that every session gets its own replies, nothing is evicted, a session can't join under another session's ID, a leaving session's in-flight commands are cancelled, the port is taken over when its owner exits, and nothing is logged. A second Chromium fixture pregrants only loopback access in a test copy of the manifest so headless Chrome doesn't need to dismiss a native permission prompt. It verifies site approval, multiple new tabs, owner-only access, redirect refusal, and manual sharing across sessions. It does not exercise Chrome's first-time permission dialog.
 
-The browser fixture loads the shipped manifest with no host permissions and opens the popup on each tab through Chrome's extension action, so access comes only from `activeTab`. It checks pairing, persistent reconnect, unshared-tab rejection, that same-site clicks keep a tab shared and a move to another site ends sharing, link filtering, snapshots, stale-target refusal, revocation, Jev tab/link selection, actual navigation and cross-origin refusal. Reconnect checks kill the worker with the popup closed and let a real Chrome alarm wake it, restart the entire browser using the same profile, and verify explicit revocation removes the saved pairing/alarm. Query checks cover evidence beyond the preview, continuation without duplicate passage IDs, privacy exclusions, compact output budgets, opt-in cached expansion and mutations during inference. Unit tests cover no-match/uncertainty, claim gates and malformed answers; the live fixture also tests real Jev evidence selection and missing revision evidence. Tests never touch your normal Chrome profile.
+The browser fixture loads the shipped manifest without required host permissions and opens the popup on each manual-share tab through Chrome's extension action, granting `activeTab`. It checks pairing, persistent reconnect, unshared-tab rejection, that same-site clicks keep a tab shared and a move to another site ends sharing, link filtering, snapshots, stale-target refusal, revocation, Jev tab/link selection, actual navigation and cross-origin refusal. Reconnect checks kill the worker with the popup closed and let a real Chrome alarm wake it, restart the entire browser using the same profile, and verify explicit revocation removes the saved pairing/alarm. Query checks cover evidence beyond the preview, continuation without duplicate passage IDs, privacy exclusions, compact output budgets, opt-in cached expansion and mutations during inference. Unit tests cover no-match/uncertainty, claim gates and malformed answers; the live fixture also tests real Jev evidence selection and missing revision evidence. Tests never touch your normal Chrome profile.
 
 ## Deliberately not in this slice
 
-Forms, buttons, downloads, arbitrary cross-origin navigation chains, iframe/shadow-DOM traversal, visual/canvas interaction, screenshots, automatic goal verification, multi-step autonomous workflows, and Chrome Web Store packaging. Synthetic DOM clicks also do not satisfy sites that require trusted physical input. Opening new tabs and clicking without asking were removed on purpose.
+Forms, buttons, downloads, arbitrary cross-origin navigation chains, iframe/shadow-DOM traversal, visual/canvas interaction, screenshots, automatic goal verification, multi-step autonomous workflows, and Chrome Web Store packaging. Synthetic DOM clicks also do not satisfy sites that require trusted physical input. Pi can open new tabs only on approved sites and still asks before every click.
 
 ## References
 

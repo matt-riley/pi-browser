@@ -20,8 +20,16 @@
   <button id="share" disabled>Share this tab</button>
   <button id="revoke" disabled>Stop sharing this tab</button>
 
+  <form id="open-sites">
+    <label for="open-url">Sites Pi can open</label>
+    <input id="open-url" type="url" required maxlength="2048" placeholder="https://example.com" autocomplete="off" spellcheck="false">
+    <button id="allow-open" type="submit" disabled>Approve site</button>
+    <p id="approved-sites"></p>
+    <p id="open-error" role="alert"></p>
+    <button id="clear-open" type="button" disabled>Clear site approvals</button>
+  </form>
   <button id="stop" class="danger">Disconnect &amp; stop all</button>
-  <p class="note">Pi can use only the tabs you share here, and asks before every click. Sharing ends when you stop it, close the tab or the tab moves to another site.</p>
+  <p class="note">Pi can use tabs you share here, or open its own tabs on approved sites. Chrome grants site access, but Pi only sees its own tabs unless you share others. Pi asks before every click. Access to a tab ends when you revoke it, close it or it moves to another site.</p>
   <script type="module" src="popup.js"></script>
 </body>
 </html>
