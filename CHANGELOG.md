@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/matt-riley/pi-browser/compare/pi-browser-v1.1.0...pi-browser-v1.1.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **security:** override semver to 7.8.6 for GHSA-rfgr-cjwv-66j6 ([#25](https://github.com/matt-riley/pi-browser/issues/25)) ([d1617e8](https://github.com/matt-riley/pi-browser/commit/d1617e82171e47ebdc32b327ed65f8c510895202))
+
 ## [1.1.0](https://github.com/matt-riley/pi-browser/compare/pi-browser-v1.0.0...pi-browser-v1.1.0) (2026-12-21)
 
 
